@@ -660,10 +660,22 @@ def split_sources(text: str) -> tuple[str, list[str]]:
     return body, list(dict.fromkeys(u for u in urls if u.startswith("http")))
 
 
-def trim_answer(text: str, limit: int = 3000) -> str:
-    """Keep the real AI answer for display, but cap it so a multi-prompt audit
-    doesn't balloon the payload. Cuts on a line boundary because these answers
-    are markdown - slicing mid-table leaves a broken table on screen."""
+# Per stored answer. Fifty prompts across nine engines is 450 answers in one
+# row, so this is the one number standing between a readable export and a
+# payload nobody wants to load. Most answers are well under it; the cap exists
+# for the rare essay, not the typical reply.
+ANSWER_LIMIT = int(os.getenv("ANSWER_LIMIT", "12000"))
+
+
+def trim_answer(text: str, limit: int = ANSWER_LIMIT) -> str:
+    """Keep the real AI answer, capped so a multi-prompt audit doesn't balloon
+    the payload. Cuts on a line boundary because these answers are markdown -
+    slicing mid-table leaves a broken table on screen.
+
+    The cap was 3000 when an answer was only ever rendered on screen, where
+    nobody reads further than that. Answers are now exported and read whole,
+    and at 3000 the long analytical ones arrived ending in an ellipsis, which
+    is the export quietly lying about what the model said."""
     if not text:
         return ""
     text, _ = split_sources(text)
@@ -989,6 +1001,15 @@ CLAUDE_MAX_TOKENS = int(os.getenv("CLAUDE_MAX_TOKENS", "8192"))
 # newer contract that can move under us.
 CLAUDE_SEARCH_TOOL = os.getenv("CLAUDE_SEARCH_TOOL", "web_search_20250305")
 CLAUDE_TIMEOUT = int(os.getenv("CLAUDE_TIMEOUT", "120"))
+
+# Unlike Perplexity and Yandex, the binding limit here is not how often a
+# request may START but how many may be in flight: Anthropic reserves the
+# declared max_tokens of every open request against the per-minute output
+# budget. At 8192 tokens a request, fifty prompts leaving together claim four
+# hundred thousand output tokens before a word is written, and the half that
+# arrive late are refused. So this one is a gate on concurrency, not a pace.
+CLAUDE_CONCURRENCY = int(os.getenv("CLAUDE_CONCURRENCY", "4"))
+CLAUDE_RETRIES = int(os.getenv("CLAUDE_RETRIES", "4"))
 ANTHROPIC_VERSION = "2023-06-01"
 CLAUDE_ENABLED = (os.getenv("CLAUDE_ENABLED", "false").lower() == "true"
                   and bool(ANTHROPIC_API_KEY))
@@ -2219,6 +2240,9 @@ def _claude_reply(data: dict) -> tuple[str, list[str], list[str]]:
             list(dict.fromkeys(retrieved)))
 
 
+_claude_gate = asyncio.Semaphore(CLAUDE_CONCURRENCY)
+
+
 async def ask_claude(prompt: str, country: str = "") -> str:
     """Claude, with Anthropic's own web_search tool.
 
@@ -2247,17 +2271,28 @@ async def ask_claude(prompt: str, country: str = "") -> str:
         tool["user_location"] = {"type": "approximate", "country": code}
 
     try:
-        async with httpx.AsyncClient(timeout=CLAUDE_TIMEOUT) as client:
-            resp = await client.post(
-                "https://api.anthropic.com/v1/messages",
-                headers={"x-api-key": ANTHROPIC_API_KEY,
-                         "anthropic-version": ANTHROPIC_VERSION,
-                         "Content-Type": "application/json"},
-                json={"model": CLAUDE_MODEL,
-                      "max_tokens": CLAUDE_MAX_TOKENS,
-                      "tools": [tool],
-                      "messages": [{"role": "user", "content": prompt}]},
-            )
+        async with _claude_gate:
+            async with httpx.AsyncClient(timeout=CLAUDE_TIMEOUT) as client:
+                for attempt in range(CLAUDE_RETRIES + 1):
+                    resp = await client.post(
+                        "https://api.anthropic.com/v1/messages",
+                        headers={"x-api-key": ANTHROPIC_API_KEY,
+                                 "anthropic-version": ANTHROPIC_VERSION,
+                                 "Content-Type": "application/json"},
+                        json={"model": CLAUDE_MODEL,
+                              "max_tokens": CLAUDE_MAX_TOKENS,
+                              "tools": [tool],
+                              "messages": [{"role": "user", "content": prompt}]},
+                    )
+                    # 429 is the rate limit; 529 is Anthropic's own "overloaded".
+                    # Both mean later, neither means wrong, and a prompt dropped
+                    # here is one the customer has already paid for and will
+                    # never see. Every other status is answered on the first try.
+                    if resp.status_code not in (429, 529):
+                        break
+                    if attempt == CLAUDE_RETRIES:
+                        break
+                    await asyncio.sleep(_retry_after(resp) or min(2 ** attempt, 8))
     except Exception as e:
         detail = f"{type(e).__name__}: {str(e)[:200]}"
         print(f"Claude error {detail}")
